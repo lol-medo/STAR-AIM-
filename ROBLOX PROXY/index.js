@@ -1,29 +1,31 @@
-// StarAim AI proxy — Express 5 + CJS, no dotenv/cors/rate-limit deps.
-// Node 18+ required (Express 5 needs it; global fetch provided by Node 18+).
+// StarAim AI proxy — Express 5 + CJS.
+// Works both locally (`node index.js`) and on Vercel (serverless function).
 
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 
-// ─── tiny .env loader (replaces dotenv) ────────────────────────────────────
+// ─── tiny .env loader (replaces dotenv) — no-op if .env doesn't exist ──────
 (function loadDotEnv() {
-  const p = path.join(__dirname, '.env');
-  if (!fs.existsSync(p)) return;
-  for (const raw of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq < 0) continue;
-    const key = line.slice(0, eq).trim();
-    let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
+  try {
+    const p = path.join(__dirname, '.env');
+    if (!fs.existsSync(p)) return;
+    for (const raw of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq < 0) continue;
+      const key = line.slice(0, eq).trim();
+      let val = line.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (!(key in process.env)) process.env[key] = val;
     }
-    if (!(key in process.env)) process.env[key] = val;
-  }
+  } catch (_) { /* ignore — Vercel passes env vars directly via process.env */ }
 })();
 
-// ─── fetch: prefer global (Node 18+), fall back to node-fetch 3 via import ─
+// ─── fetch: prefer global (Node 18+), fall back to node-fetch 3 ───────────
 const _fetch = (typeof globalThis.fetch === 'function')
   ? globalThis.fetch.bind(globalThis)
   : ((...args) => import('node-fetch').then(({ default: f }) => f(...args)));
@@ -35,13 +37,12 @@ const PORT = Number(process.env.PORT || 3000);
 const CLIENT_TOKEN = process.env.CLIENT_TOKEN || '';
 const UPSTREAM_TIMEOUT_MS = 30_000;
 
-// POST /v1/<provider>  →  forward body + attach key
 const PROVIDERS = {
   gemini: {
     url: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     headers: (key) => ({ 'x-goog-api-key': key }),
     key: () => process.env.GEMINI_KEY,
-    keepModelInBody: false,        // Gemini model lives in the URL
+    keepModelInBody: false,
   },
   openrouter: {
     url: () => 'https://openrouter.ai/api/v1/chat/completions',
@@ -81,7 +82,7 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '256kb' }));
 
 // Per-token in-memory rate limiter (replaces express-rate-limit)
-const buckets = new Map();     // token → { count, resetAt }
+const buckets = new Map();
 const WINDOW_MS = 60_000;
 const MAX_PER_WINDOW = 30;
 function rateLimit(req, res, next) {
@@ -152,13 +153,22 @@ app.use((req, res) => res.status(404).json({ error: 'not_found' }));
 // Error handler — Express 5 auto-forwards rejected async route promises here
 app.use((err, req, res, next) => {
   const msg = String((err && err.message) || err);
-  res.status(err && err.status || 500).json({ error: msg });
+  res.status((err && err.status) || 500).json({ error: msg });
 });
 
-// ─── start ────────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
-  const ready = Object.keys(PROVIDERS).filter(n => PROVIDERS[n].key());
-  console.log(`[proxy] listening on :${PORT}`);
-  console.log(`[proxy] providers configured: ${ready.length ? ready.join(', ') : '(none — add keys to .env)'}`);
-  if (!CLIENT_TOKEN) console.warn('[proxy] ⚠ CLIENT_TOKEN is empty — set it in .env before exposing publicly');
-});
+// ─── Vercel entrypoint ────────────────────────────────────────────────────
+// Export the Express app. Vercel's @vercel/node builder detects this and
+// invokes it as a serverless function on every request.
+module.exports = app;
+
+// Local dev only: `node index.js` still starts a real listener.
+// `require.main === module` is true ONLY when this file is run directly —
+// on Vercel (and when required as a module) it is false, so listen() is skipped.
+if (require.main === module) {
+  app.listen(PORT, () => {
+    const ready = Object.keys(PROVIDERS).filter(n => PROVIDERS[n].key());
+    console.log(`[proxy] listening on :${PORT}`);
+    console.log(`[proxy] providers configured: ${ready.length ? ready.join(', ') : '(none — add keys to .env)'}`);
+    if (!CLIENT_TOKEN) console.warn('[proxy] ⚠ CLIENT_TOKEN is empty — set it in .env before exposing publicly');
+  });
+}
